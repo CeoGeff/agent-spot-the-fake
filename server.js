@@ -212,4 +212,7 @@ app.get('/players', (req, res) => {
   });
 });
 
-app.listen(PORT, () => console.log(`Till Payment Server running on port ${PORT}`));
+if (require.main === module) {
+  app.listen(PORT, () => console.log(`Till Payment Server running on port ${PORT}`));
+}
+module.exports = app;
