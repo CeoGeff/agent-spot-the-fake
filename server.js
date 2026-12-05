@@ -17,11 +17,15 @@ const TILL_NUMBER = process.env.TILL_NUMBER || '3056305';
 const PASSKEY = process.env.PASSKEY;
 const CALLBACK_URL = process.env.CALLBACK_URL;
 
-// ========== ADMIN GAME CONTROL - GAME ALWAYS OPEN ==========
-let gameOpen = true; // Game ALWAYS OPEN - never closes
+// ========== GAME STATE ==========
+let gameOpen = true;
 let gameStarted = false;
-let paidPlayers = []; // Every successful payment = 1 entry, even same phone
-let pendingSTK = {}; // phone -> timestamp of last STK, to stop duplicate STK bug
+let paidPlayers = []; // For Admin panel - history, never used for game entry
+let pendingSTK = {}; // phone -> timestamp of last STK
+
+// NEW: Payments tracked by CheckoutRequestID - this is the truth
+// { checkoutId: { checkoutId, phone, amount, status: 'PENDING'|'PAID'|'USED', receipt, createdAt, paidAt } }
+let payments = {};
 
 app.get('/game-state', (req, res) => {
   res.json({ gameOpen, gameStarted, playersCount: paidPlayers.length, paidPlayers });
@@ -35,24 +39,25 @@ app.post('/admin/open', (req, res) => {
 });
 
 app.post('/admin/close', (req, res) => {
-  gameOpen = true; // CHANGED: Game stays ALWAYS OPEN, close is disabled
+  gameOpen = true;
   console.log('GAME CLOSE IGNORED - Game is ALWAYS OPEN');
   res.json({ success: true, gameOpen, gameStarted });
 });
 
 app.post('/admin/start', (req, res) => {
   gameStarted = true;
-  gameOpen = true; // CHANGED: Keep game OPEN even after start
+  gameOpen = true;
   console.log('GAME STARTED - Game stays OPEN');
   res.json({ success: true, gameOpen, gameStarted });
 });
 
 app.post('/admin/reset', (req, res) => {
-  gameOpen = true; // CHANGED: Reset does NOT close game
+  gameOpen = true;
   gameStarted = false;
   paidPlayers = [];
   pendingSTK = {};
-  console.log('GAME RESET by Admin - Game stays OPEN');
+  // NOTE: We do NOT clear payments here - old payments must stay USED so they cannot be reused
+  console.log('GAME RESET by Admin - Game stays OPEN, old payments stay USED');
   res.json({ success: true, gameOpen, gameStarted });
 });
 
@@ -67,10 +72,8 @@ async function getToken() {
 
 // STK Push Endpoint - called from index.html
 app.post('/pay', async (req, res) => {
-  // REMOVED: BLOCK IF GAME CLOSED - Game is ALWAYS OPEN now
-  if (gameStarted) {
-    return res.status(403).json({ success: false, message: 'Game already STARTED. No more payments.' });
-  }
+  // FIXED: Removed gameStarted block - Pay To Play must work anytime, not just before admin start
+  // Old code blocked all payments after admin pressed Start
 
   try {
     const { phone, amount } = req.body;
@@ -81,9 +84,6 @@ app.post('/pay', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid phone. Use 0712345678' });
     }
 
-    // 2. BLOCK DUPLICATE STK - FIXES "STK NOT POPPING 2ND TIME"
-    // If same phone requested STK in last 90 seconds, block it.
-    // Safaricom blocks 2nd STK if 1st is still pending.
     const now = Date.now();
     const lastRequest = pendingSTK[cleanPhone];
     if (lastRequest && (now - lastRequest < 90000)) {
@@ -95,7 +95,6 @@ app.post('/pay', async (req, res) => {
     const payAmount = Math.round(Number(amount) || 20);
     const token = await getToken();
 
-    // Correct EAT timestamp YYYYMMDDHHMMSS
     const d = new Date(Date.now() + 3 * 60 * 60 * 1000); // EAT = UTC+3
     const timestamp = d.getUTCFullYear().toString() +
       String(d.getUTCMonth() + 1).padStart(2, '0') +
@@ -126,15 +125,35 @@ app.post('/pay', async (req, res) => {
     });
     console.log('Daraja Response:', response.data);
 
-    // If Daraja rejected it, clear pending so user can retry immediately
     if (response.data.ResponseCode !== '0' && response.data.ResponseCode !== 0) {
       delete pendingSTK[cleanPhone];
+      return res.json({ success: false, message: response.data.ResponseDescription || 'STK rejected by Daraja', data: response.data });
     }
 
-    res.json({ success: true, data: response.data });
+    const checkoutId = response.data.CheckoutRequestID;
+
+    // FIXED: Save PENDING payment by CheckoutRequestID - frontend polls THIS id only
+    payments[checkoutId] = {
+      checkoutId: checkoutId,
+      phone: cleanPhone,
+      amount: payAmount,
+      status: 'PENDING',
+      receipt: '',
+      createdAt: new Date().toISOString(),
+      paidAt: null,
+      merchantRequestId: response.data.MerchantRequestID || ''
+    };
+
+    // FIXED: Return CheckoutRequestID at TOP level - frontend expects this
+    res.json({
+      success: true,
+      CheckoutRequestID: checkoutId,
+      checkoutId: checkoutId,
+      MerchantRequestID: response.data.MerchantRequestID,
+      data: response.data
+    });
   } catch (err) {
     console.error('STK Error:', err.response?.data || err.message);
-    // On error, allow retry - clear pending for this phone
     try {
       let p = String(req.body.phone || '').replace(/\D/g, '');
       if (p.startsWith('0')) p = '254' + p.slice(1);
@@ -153,6 +172,7 @@ app.post('/callback', (req, res) => {
     const body = req.body.Body?.stkCallback;
     if (body) {
       const resultCode = body.ResultCode;
+      const checkoutId = body.CheckoutRequestID;
       const metadata = body.CallbackMetadata?.Item || [];
       const getVal = (name) => {
         const item = metadata.find(i => i.Name === name);
@@ -162,24 +182,46 @@ app.post('/callback', (req, res) => {
       const amount = getVal('Amount');
       const receipt = getVal('MpesaReceiptNumber');
 
-      // Clear pending - user finished (paid or cancelled)
       if (phone) delete pendingSTK[String(phone)];
 
       if (resultCode === 0) {
-        console.log(`PAYMENT SUCCESS: ${phone} paid ${amount} Receipt: ${receipt}`);
-        // FIXED: Always push - same phone paying 3 times = 3 entries
-        // Old code had: if (!paidPlayers.find(...)) - that blocked 2nd/3rd payment
+        console.log(`PAYMENT SUCCESS: ${phone} paid ${amount} Receipt: ${receipt} Checkout: ${checkoutId}`);
+        // FIXED: Mark THIS CheckoutRequestID as PAID - not just push to phone list
+        if (checkoutId && payments[checkoutId]) {
+          payments[checkoutId].status = 'PAID';
+          payments[checkoutId].receipt = receipt || '';
+          payments[checkoutId].phone = String(phone || payments[checkoutId].phone);
+          payments[checkoutId].amount = Number(amount) || payments[checkoutId].amount;
+          payments[checkoutId].paidAt = new Date().toISOString();
+        } else if (checkoutId) {
+          // Callback arrived but /pay record missing (server restarted) - recreate it as PAID
+          payments[checkoutId] = {
+            checkoutId: checkoutId,
+            phone: String(phone || ''),
+            amount: Number(amount) || 20,
+            status: 'PAID',
+            receipt: receipt || '',
+            createdAt: new Date().toISOString(),
+            paidAt: new Date().toISOString(),
+            merchantRequestId: body.MerchantRequestID || ''
+          };
+        }
         if (phone) {
           paidPlayers.push({
             phone: String(phone),
             amount: Number(amount) || 20,
             receipt: receipt || '',
+            checkoutId: checkoutId || '',
             time: new Date().toISOString()
           });
-          console.log(`Total entries now: ${paidPlayers.length} - Total collected: KSh ${paidPlayers.reduce((s,p)=>s+(Number(p.amount)||20),0)}`);
+          console.log(`Total entries now: ${paidPlayers.length}`);
         }
       } else {
-        console.log(`PAYMENT FAILED/CANCELLED: ${phone} ResultCode: ${resultCode} Desc: ${body.ResultDesc}`);
+        console.log(`PAYMENT FAILED/CANCELLED: ${phone} ResultCode: ${resultCode} Desc: ${body.ResultDesc} Checkout: ${checkoutId}`);
+        // FIXED: Mark as FAILED so frontend stops waiting and can retry
+        if (checkoutId && payments[checkoutId]) {
+          payments[checkoutId].status = 'FAILED';
+        }
       }
     }
   } catch (e) {
@@ -191,28 +233,98 @@ app.post('/callback', (req, res) => {
 
 app.get('/', (req, res) => res.send('AGENT Spot The Fake - Till Server Running'));
 
-// Check if phone has PAID - called by index.html while waiting
-app.get('/check-payment/:phone', (req, res) => {
-  let p = String(req.params.phone || '').replace(/\D/g, '');
+// FIXED: Check payment by CheckoutRequestID - NOT by phone
+// Frontend polls /check-payment/<CheckoutRequestID> only
+// Old code checked by phone and returned OLD payment -> game started before PIN
+app.get('/check-payment/:id', (req, res) => {
+  const id = String(req.params.id || '').trim();
+
+  // 1. If id is a CheckoutRequestID (ws_... or long) - return THAT payment only
+  if (payments[id]) {
+    const p = payments[id];
+    return res.json({
+      paid: p.status === 'PAID',
+      success: p.status === 'PAID',
+      status: p.status,
+      CheckoutRequestID: p.checkoutId,
+      checkoutId: p.checkoutId,
+      phone: p.phone,
+      amount: p.amount,
+      receipt: p.receipt,
+      MpesaReceiptNumber: p.receipt,
+      time: p.paidAt || p.createdAt,
+      createdAt: p.createdAt,
+      paidAt: p.paidAt,
+      used: p.status === 'USED',
+      alreadyUsed: p.status === 'USED'
+    });
+  }
+
+  // 2. If id looks like a phone - DO NOT return old payment
+  // Return paid:false so frontend never starts on old payment
+  // Frontend now uses CheckoutRequestID only, this is just for backwards compat / admin debug
+  let p = id.replace(/\D/g, '');
   if (p.startsWith('0')) p = '254' + p.slice(1);
-  const found = paidPlayers.find(x => x.phone === p);
-  if (found) return res.json({ paid: true, ...found });
-  res.json({ paid: false });
+  if (/^254[17]\d{8}$/.test(p)) {
+    // Find latest PAID + NOT USED payment for this phone, but only if it is very fresh (last 120s)
+    // This prevents old payment from yesterday starting a new game
+    const fresh = Object.values(payments)
+      .filter(x => x.phone === p && x.status === 'PAID')
+      .sort((a,b) => new Date(b.paidAt || b.createdAt) - new Date(a.paidAt || a.createdAt))[0];
+    if (fresh) {
+      const age = Date.now() - new Date(fresh.paidAt || fresh.createdAt).getTime();
+      if (age < 120000) {
+        return res.json({ paid: true, success: true, status: 'PAID', CheckoutRequestID: fresh.checkoutId, checkoutId: fresh.checkoutId, phone: fresh.phone, amount: fresh.amount, receipt: fresh.receipt, MpesaReceiptNumber: fresh.receipt, time: fresh.paidAt, createdAt: fresh.createdAt, paidAt: fresh.paidAt, used: false });
+      }
+    }
+    return res.json({ paid: false, status: 'NOT_FOUND', message: 'Use CheckoutRequestID, not phone' });
+  }
+
+  // 3. Unknown CheckoutRequestID - not paid yet (still PENDING or never existed)
+  return res.json({ paid: false, status: 'PENDING' });
+});
+
+// NEW: Mark payment as USED - called by frontend right before starting game
+// 1 Payment = 1 Play. Second call with same CheckoutRequestID will be rejected
+app.post('/use-payment', (req, res) => {
+  const checkoutId = req.body.checkoutId || req.body.CheckoutRequestID || req.body.checkoutID;
+  const phone = req.body.phone || '';
+  if (!checkoutId) return res.status(400).json({ success: false, message: 'checkoutId required' });
+  const p = payments[checkoutId];
+  if (!p) return res.status(404).json({ success: false, message: 'Payment not found' });
+  if (p.status === 'USED') return res.status(409).json({ success: false, used: true, message: 'This payment was already used for a game' });
+  if (p.status !== 'PAID') return res.status(400).json({ success: false, message: 'Payment not PAID yet, status: ' + p.status });
+  p.status = 'USED';
+  console.log(`Payment USED: ${checkoutId} Phone: ${p.phone} Receipt: ${p.receipt}`);
+  res.json({ success: true, used: true, CheckoutRequestID: checkoutId });
+});
+
+// NEW: Verify payment can start a game - called by frontend in startLevel(4)
+app.post('/verify-play', (req, res) => {
+  const checkoutId = req.body.checkoutId || req.body.CheckoutRequestID;
+  if (!checkoutId) return res.json({ allowed: false, used: true, message: 'No checkoutId' });
+  const p = payments[checkoutId];
+  if (!p) return res.json({ allowed: false, used: false, message: 'Payment not found' });
+  if (p.status === 'USED') return res.json({ allowed: false, used: true, message: 'Already used' });
+  if (p.status === 'PAID') return res.json({ allowed: true, used: false, status: 'PAID' });
+  return res.json({ allowed: false, used: false, status: p.status });
 });
 
 // List all paid players - for Admin panel
-// FIXED: Total = SUM of all amounts, not count * 20
 app.get('/players', (req, res) => {
   const total = paidPlayers.reduce((sum, p) => sum + (Number(p.amount) || 20), 0);
   res.json({
     count: paidPlayers.length,
     total: total,
     prizePool: Math.floor(total * 0.4),
-    players: paidPlayers
+    players: paidPlayers,
+    payments: Object.values(payments)
   });
 });
 
-if (require.main === module) {
-  app.listen(PORT, () => console.log(`Till Payment Server running on port ${PORT}`));
-}
-module.exports = app;
+// Debug - see all payments by CheckoutRequestID
+app.get('/payments', (req, res) => {
+  res.json(Object.values(payments));
+});
+
+app.listen(PORT, () => console.log(`Till Payment Server running on port ${PORT}`));
